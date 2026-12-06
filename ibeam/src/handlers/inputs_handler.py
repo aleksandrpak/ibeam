@@ -231,7 +231,9 @@ class InputsHandler:
         source_conf = self._inputs_dir / 'conf.yaml'
         if source_conf.is_file():
             _LOGGER.info('Loading custom conf.yaml from IBEAM_INPUTS_DIR')
-            loaded = yaml.safe_load(source_conf.read_text(encoding='utf-8')) or {}
+            loaded = yaml.safe_load(source_conf.read_text(encoding='utf-8'))
+            if loaded is None:
+                loaded = {}
             if not isinstance(loaded, dict):
                 raise RuntimeError('Invalid conf.yaml: top-level mapping expected')
             conf = loaded

@@ -1,6 +1,9 @@
 import http.client
+import importlib
+import logging
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -9,12 +12,12 @@ from pathlib import Path
 from unittest import mock
 
 from ibeam import ibeam_starter
-from ibeam.src import two_fa_selector, var
+from ibeam.src import logs, two_fa_selector, var
 from ibeam.src.gateway_client import GatewayClient
 from ibeam.src.handlers.http_handler import HttpHandler, Status
 from ibeam.src.handlers.inputs_handler import InputsHandler
 from ibeam.src.handlers.login_handler import AttemptException, LoginHandler
-from ibeam.src.handlers.process_handler import build_sanitized_child_env
+from ibeam.src.handlers.process_handler import ProcessHandler, build_sanitized_child_env
 from ibeam.src.handlers.secrets_handler import SecretsHandler
 from ibeam.src.handlers.strategy_handler import StrategyHandler
 from ibeam.src.health_server import new_health_server
@@ -452,6 +455,7 @@ class HardenedIbeamTests(unittest.TestCase):
             prepare_runtime=True,
         )
         orig_pem = Path(daemon_ih.cacert_pem_path).read_bytes()
+        orig_conf = Path(daemon_ih.conf_yaml_path).read_bytes()
 
         env_vars = {
             'IBEAM_INPUTS_DIR': str(inputs_dir),
@@ -461,29 +465,187 @@ class HardenedIbeamTests(unittest.TestCase):
             'IBEAM_CHROME_DRIVER_PATH': '/usr/bin/chromedriver',
         }
         with mock.patch.dict(os.environ, env_vars, clear=False):
-            for flag in ('--check', '--tickle', '--authenticate', '--kill'):
-                with (
-                    mock.patch('sys.argv', ['ibeam_starter.py', flag]),
-                    mock.patch('ibeam.ibeam_starter.new_health_server', create=True) as _,
-                    mock.patch('ibeam.src.gateway_client.new_health_server') as health_srv,
-                    mock.patch('ibeam.ibeam_starter.HttpHandler') as http_cls,
-                    mock.patch('ibeam.ibeam_starter.StrategyHandler') as strat_cls,
-                    mock.patch('ibeam.ibeam_starter.ProcessHandler') as proc_cls,
-                ):
-                    http_inst = http_cls.return_value
-                    http_inst.get_status.return_value = Status(running=True, session=True, connected=True, authenticated=True)
-                    http_inst.tickle.return_value = Status(running=True)
-                    strat_cls.return_value.try_authenticating.return_value = (True, False, Status(authenticated=True))
-                    proc_cls.return_value.kill_gateway.return_value = True
+            importlib.reload(var)
+            try:
+                for flag in ('--check', '--tickle', '--authenticate', '--kill'):
+                    with (
+                        mock.patch('sys.argv', ['ibeam_starter.py', flag]),
+                        mock.patch('ibeam.src.gateway_client.new_health_server') as health_srv,
+                        mock.patch('ibeam.ibeam_starter.HttpHandler') as http_cls,
+                        mock.patch('ibeam.ibeam_starter.StrategyHandler') as strat_cls,
+                        mock.patch('ibeam.ibeam_starter.ProcessHandler') as proc_cls,
+                    ):
+                        http_inst = http_cls.return_value
+                        http_inst.get_status.return_value = Status(running=True, session=True, connected=True, authenticated=True)
+                        http_inst.tickle.return_value = Status(running=True)
+                        strat_cls.return_value.try_authenticating.return_value = (True, False, Status(authenticated=True))
+                        proc_cls.return_value.kill_gateway.return_value = True
 
-                    rc = ibeam_starter.main()
-                    self.assertEqual(rc, 0)
-                    health_srv.assert_not_called()
-                    http_inst.logout.assert_not_called()
-                    if flag != '--kill':
-                        proc_cls.return_value.kill_gateway.assert_not_called()
+                        self.assertEqual(ibeam_starter.main(), 0)
+                        health_srv.assert_not_called()
+                        http_inst.logout.assert_not_called()
+                        if flag == '--kill':
+                            http_cls.assert_not_called()
+                        else:
+                            passed_ih = http_cls.call_args.kwargs['inputs_handler']
+                            self.assertEqual(passed_ih.cacert_pem_path, daemon_ih.cacert_pem_path)
+                            self.assertEqual(passed_ih.spki_pin_b64, daemon_ih.spki_pin_b64)
+                            proc_cls.return_value.kill_gateway.assert_not_called()
+
+                for flag in ('--check', '--tickle', '--authenticate'):
+                    with (
+                        mock.patch('sys.argv', ['ibeam_starter.py', flag]),
+                        mock.patch('ibeam.ibeam_starter.HttpHandler') as http_cls,
+                        mock.patch('ibeam.ibeam_starter.StrategyHandler') as strat_cls,
+                        mock.patch('ibeam.ibeam_starter.ProcessHandler'),
+                    ):
+                        http_cls.return_value.get_status.return_value = Status(running=True, authenticated=False)
+                        http_cls.return_value.tickle.return_value = Status(running=False)
+                        strat_cls.return_value.try_authenticating.return_value = (False, False, Status())
+                        self.assertEqual(ibeam_starter.main(), 1)
+            finally:
+                importlib.reload(var)
 
         self.assertEqual(Path(daemon_ih.cacert_pem_path).read_bytes(), orig_pem)
+        self.assertEqual(Path(daemon_ih.conf_yaml_path).read_bytes(), orig_conf)
+
+    def test_inputs_handler_mounted_cert_cors_and_invalid_yaml_guards(self):
+        if not shutil.which('keytool'):
+            self.skipTest('keytool not installed in local environment')
+
+        gateway_dir = Path(self.tmp_dir) / 'gw'
+        gateway_dir.mkdir()
+        seed_ih = InputsHandler(
+            inputs_dir=str(Path(self.tmp_dir) / 'seed-inputs'),
+            gateway_dir=str(gateway_dir),
+            runtime_dir=str(Path(self.tmp_dir) / 'seed-runtime'),
+            prepare_runtime=True,
+        )
+
+        # Valid mounted pair + custom CORS overwritten to disabled.
+        good_inputs = Path(self.tmp_dir) / 'good-inputs'
+        good_inputs.mkdir()
+        shutil.copyfile(seed_ih.cacert_jks_path, good_inputs / 'cacert.jks')
+        shutil.copyfile(seed_ih.cacert_pem_path, good_inputs / 'cacert.pem')
+        (good_inputs / 'conf.yaml').write_text(
+            'listenPort: 5000\nsslCert: "cacert.jks"\nsslPwd: "mounted-pass"\n'
+            'cors:\n  allowOrigin: true\n  allowCredentials: true\n  origin.allowed: "https://evil.example"\n',
+            encoding='utf-8',
+        )
+        mounted_ih = InputsHandler(
+            inputs_dir=str(good_inputs),
+            gateway_dir=str(gateway_dir),
+            runtime_dir=str(Path(self.tmp_dir) / 'mounted-runtime'),
+            prepare_runtime=True,
+        )
+        conf_text = Path(mounted_ih.conf_yaml_path).read_text(encoding='utf-8')
+        self.assertIn('allowOrigin: false', conf_text)
+        self.assertIn('allowCredentials: false', conf_text)
+        self.assertNotIn('evil.example', conf_text)
+
+        # Unsupported sslCert rejected when using mounted certs.
+        (good_inputs / 'conf.yaml').write_text(
+            'listenPort: 5000\nsslCert: "custom.jks"\nsslPwd: "mounted-pass"\n',
+            encoding='utf-8',
+        )
+        with self.assertRaises(RuntimeError):
+            InputsHandler(
+                inputs_dir=str(good_inputs),
+                gateway_dir=str(gateway_dir),
+                runtime_dir=str(Path(self.tmp_dir) / 'bad-cert-runtime'),
+                prepare_runtime=True,
+            )
+
+        # Unpaired cert (cacert.jks without cacert.pem) rejected.
+        unpaired = Path(self.tmp_dir) / 'unpaired-inputs'
+        unpaired.mkdir()
+        shutil.copyfile(seed_ih.cacert_jks_path, unpaired / 'cacert.jks')
+        with self.assertRaises(RuntimeError):
+            InputsHandler(
+                inputs_dir=str(unpaired),
+                gateway_dir=str(gateway_dir),
+                runtime_dir=str(Path(self.tmp_dir) / 'unpaired-runtime'),
+                prepare_runtime=True,
+            )
+
+        # Falsy non-mapping YAML document ("[]") must raise RuntimeError rather than collapsing to {}.
+        falsy_yaml = Path(self.tmp_dir) / 'falsy-yaml-inputs'
+        falsy_yaml.mkdir()
+        (falsy_yaml / 'conf.yaml').write_text('[]\n', encoding='utf-8')
+        with self.assertRaises(RuntimeError):
+            InputsHandler(
+                inputs_dir=str(falsy_yaml),
+                gateway_dir=str(gateway_dir),
+                runtime_dir=str(Path(self.tmp_dir) / 'falsy-yaml-runtime'),
+                prepare_runtime=True,
+            )
+
+    def test_gateway_client_request_stop_and_health_server_disabled(self):
+        with mock.patch('ibeam.src.gateway_client.new_health_server') as health_srv:
+            http_mock = mock.Mock()
+            http_mock.logout.return_value = True
+            proc_mock = mock.Mock()
+            client = GatewayClient(
+                http_handler=http_mock,
+                strategy_handler=mock.Mock(),
+                process_handler=proc_mock,
+                health_server_port=5001,
+                maintenance_interval=60,
+                request_retries=1,
+                start_health_server=False,
+            )
+            health_srv.assert_not_called()
+            client.request_stop()
+            rc = client.maintain()
+            self.assertEqual(rc, 0)
+            proc_mock.kill_gateway.assert_called_once()
+
+    def test_process_handler_jvm_bounds_and_premature_exit_and_log_stderr_floor(self):
+        inputs_mock = mock.Mock()
+        inputs_mock.runtime_dir = self.tmp_dir
+        inputs_mock.conf_dir = str(Path(self.tmp_dir) / 'conf')
+        inputs_mock.logback_xml_path = str(Path(self.tmp_dir) / 'logback.xml')
+
+        proc = ProcessHandler(
+            gateway_dir='/srv/clientportal.gw',
+            gateway_process_match='GatewayStart',
+            gateway_startup=2,
+            verify_connection=lambda: Status(running=False),
+            inputs_handler=inputs_mock,
+        )
+        fake_popen = mock.Mock()
+        fake_popen.poll.return_value = 137
+        fake_popen.returncode = 137
+        fake_proc_obj = mock.Mock()
+        fake_proc_obj.pid = 4242
+
+        with (
+            mock.patch('ibeam.src.handlers.process_handler.subprocess.Popen', return_value=fake_popen) as popen_cls,
+            mock.patch('ibeam.src.handlers.process_handler._find_procs_by_name', side_effect=[[], [fake_proc_obj]]),
+            mock.patch('ibeam.src.handlers.process_handler.time.sleep'),
+        ):
+            # In Loop 1 fake_popen.poll() is mocked to 137 (premature crash before pid lookup),
+            # so let Loop 1 succeed (poll() == None) and Loop 2 hit premature exit (137).
+            fake_popen.poll.side_effect = [None, 137]
+            result = proc.start_gateway()
+
+        self.assertIsNone(result)
+        spawn_args = popen_cls.call_args.kwargs['args']
+        self.assertIn('-Xmx256m', spawn_args)
+        spawn_env = popen_cls.call_args.kwargs['env']
+        self.assertEqual(spawn_env['HOME'], str(Path(self.tmp_dir) / 'java-home'))
+        self.assertTrue((Path(self.tmp_dir) / 'java-home').is_dir())
+
+        test_logger = logging.Logger('test_ibeam_logs')
+        h_out = logging.StreamHandler(stream=sys.stdout)
+        h_out.setLevel(logging.INFO)
+        h_err = logging.StreamHandler(stream=sys.stderr)
+        h_err.setLevel(logging.WARNING)
+        test_logger.addHandler(h_out)
+        test_logger.addHandler(h_err)
+        logs.set_level_for_all(test_logger, logging.DEBUG)
+        self.assertEqual(h_out.level, logging.DEBUG)
+        self.assertEqual(h_err.level, logging.WARNING)
 
 
 if __name__ == '__main__':
