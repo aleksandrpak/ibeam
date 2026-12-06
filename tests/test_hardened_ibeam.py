@@ -8,6 +8,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
+from ibeam import ibeam_starter
 from ibeam.src import two_fa_selector, var
 from ibeam.src.gateway_client import GatewayClient
 from ibeam.src.handlers.http_handler import HttpHandler, Status
@@ -17,6 +18,7 @@ from ibeam.src.handlers.process_handler import build_sanitized_child_env
 from ibeam.src.handlers.secrets_handler import SecretsHandler
 from ibeam.src.handlers.strategy_handler import StrategyHandler
 from ibeam.src.health_server import new_health_server
+from ibeam.src.login.driver import DriverFactory
 from ibeam.src.login.targets import Target
 
 
@@ -167,9 +169,6 @@ class HardenedIbeamTests(unittest.TestCase):
             http_handler=http_mock,
             login_handler=mock.Mock(),
             process_handler=proc_mock,
-            reauthenticate_wait=1,
-            restart_failed_sessions=False,
-            restart_wait=1,
             max_reauthenticate_retries=1,
             max_status_check_retries=1,
             expected_account_prefix='DU',
@@ -249,6 +248,242 @@ class HardenedIbeamTests(unittest.TestCase):
         exit_code = client.maintain()
         self.assertEqual(exit_code, 1)
         proc_mock.kill_gateway.assert_called()
+
+    def test_strategy_handler_live_isolation_paper_default_and_empty_accounts(self):
+        http_mock = mock.Mock()
+        http_mock.get_status.return_value = Status(
+            running=True,
+            session=True,
+            connected=True,
+            authenticated=True,
+            competing=False,
+        )
+        http_mock.logout.return_value = True
+        proc_mock = mock.Mock()
+
+        live_strategy = StrategyHandler(
+            http_handler=http_mock,
+            login_handler=mock.Mock(),
+            process_handler=proc_mock,
+            max_reauthenticate_retries=1,
+            max_status_check_retries=1,
+            expected_account_prefix='U',
+        )
+
+        for allowed in (['U1234567'], ['F1234567']):
+            http_mock.reset_mock()
+            proc_mock.reset_mock()
+            http_mock.get_accounts.return_value = allowed
+            ok, shutdown, _ = live_strategy.try_authenticating()
+            self.assertTrue(ok)
+            self.assertFalse(shutdown)
+
+        for blocked in (['DU7654321'], ['DF7654321'], ['UNKNOWN']):
+            http_mock.reset_mock()
+            proc_mock.reset_mock()
+            http_mock.get_accounts.return_value = blocked
+            ok, shutdown, _ = live_strategy.try_authenticating()
+            self.assertFalse(ok)
+            self.assertTrue(shutdown)
+            http_mock.logout.assert_called_once()
+            proc_mock.kill_gateway.assert_called_once()
+
+        http_mock.reset_mock()
+        proc_mock.reset_mock()
+        http_mock.get_accounts.return_value = []
+        with mock.patch('time.sleep'):
+            ok, shutdown, _ = live_strategy.try_authenticating()
+        self.assertFalse(ok)
+        self.assertFalse(shutdown)
+        self.assertFalse(live_strategy.account_verified)
+
+        paper_auto = StrategyHandler(
+            http_handler=http_mock,
+            login_handler=mock.Mock(),
+            process_handler=proc_mock,
+            max_reauthenticate_retries=1,
+            max_status_check_retries=1,
+            expected_account_prefix='',
+            use_paper_account=True,
+        )
+        self.assertEqual(paper_auto.expected_account_prefix, 'DU')
+
+    def test_http_and_login_reject_plaintext_base_url(self):
+        inputs_mock = mock.Mock()
+        inputs_mock.cacert_pem_path = '/tmp/nonexistent.pem'
+        with self.assertRaises(ValueError):
+            HttpHandler(
+                inputs_handler=inputs_mock,
+                base_url='http://localhost:5000',
+                route_validate='/v',
+                route_tickle='/t',
+                route_logout='/l',
+                route_reauthenticate='/r',
+                route_initialise='/i',
+                route_accounts='/a',
+                request_timeout=5,
+            )
+
+        with self.assertRaises(ValueError):
+            LoginHandler(
+                secrets_handler=mock.Mock(),
+                two_fa_handler=None,
+                driver_factory=mock.Mock(),
+                targets={},
+                base_url='http://localhost:5000',
+                route_auth='/sso/Login',
+                two_fa_select_target='IB Key',
+                max_immediate_attempts=1,
+                oauth_timeout=5,
+                max_presubmit_buffer=10,
+                min_presubmit_buffer=0,
+                max_failed_auth=2,
+                outputs_dir=self.tmp_dir,
+            )
+
+    def test_step_error_refreshes_driver_and_health_server_reports_500_on_shutdown(self):
+        handler = LoginHandler(
+            secrets_handler=SecretsHandler(secrets_source='env'),
+            two_fa_handler=None,
+            driver_factory=mock.Mock(),
+            targets={'SUCCESS': Target('TAG_NAME@@Client login succeeds')},
+            base_url='https://localhost:5000',
+            route_auth='/sso/Login',
+            two_fa_select_target='IB Key',
+            max_immediate_attempts=2,
+            oauth_timeout=5,
+            max_presubmit_buffer=10,
+            min_presubmit_buffer=0,
+            max_failed_auth=5,
+            outputs_dir=self.tmp_dir,
+        )
+        fake_driver = mock.Mock()
+        with mock.patch('time.sleep'):
+            with self.assertRaises(AttemptException) as ctx:
+                handler.step_error(_FakeElement('Temporary login glitch'), driver=fake_driver)
+        self.assertEqual(ctx.exception.cause, 'continue')
+        fake_driver.refresh.assert_called_once()
+
+        server = new_health_server(0, lambda: True, lambda: True)
+        _, port = server.server_address
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(f'http://127.0.0.1:{port}/livez', timeout=2)
+            self.assertEqual(err.exception.code, 500)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_driver_factory_cleans_up_on_timeout_error_and_pins_spki(self):
+        factory = DriverFactory(
+            driver_path='/usr/bin/chromedriver',
+            binary_path='/usr/bin/chromium',
+            spki_pin_b64='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+            runtime_dir=self.tmp_dir,
+        )
+        fake_driver = mock.Mock()
+        fake_driver.set_page_load_timeout.side_effect = RuntimeError('timeout setup failed')
+
+        with mock.patch('ibeam.src.login.driver.webdriver.Chrome', return_value=fake_driver) as chrome_cls:
+            with self.assertRaises(RuntimeError):
+                factory.new_driver()
+
+        fake_driver.quit.assert_called_once()
+        self.assertEqual(list(Path(self.tmp_dir).glob('ibeam-chrome-*')), [])
+        opts_args = chrome_cls.call_args.kwargs['options'].arguments
+        self.assertIn('--headless=new', opts_args)
+        self.assertIn('--ignore-certificate-errors-spki-list=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', opts_args)
+        self.assertNotIn('--ignore-certificate-errors', opts_args)
+
+    def test_inputs_handler_mounted_cert_validation_and_readonly_probe_mode(self):
+        if not shutil.which('keytool'):
+            self.skipTest('keytool not installed in local environment')
+
+        inputs_dir = Path(self.tmp_dir) / 'inputs'
+        gateway_dir = Path(self.tmp_dir) / 'gw'
+        runtime_dir = Path(self.tmp_dir) / 'runtime'
+        inputs_dir.mkdir()
+        gateway_dir.mkdir()
+
+        daemon_ih = InputsHandler(
+            inputs_dir=str(inputs_dir),
+            gateway_dir=str(gateway_dir),
+            runtime_dir=str(runtime_dir),
+            prepare_runtime=True,
+        )
+        orig_pem = Path(daemon_ih.cacert_pem_path).read_bytes()
+        orig_conf = Path(daemon_ih.conf_yaml_path).read_bytes()
+
+        probe_ih = InputsHandler(
+            inputs_dir=str(inputs_dir),
+            gateway_dir=str(gateway_dir),
+            runtime_dir=str(runtime_dir),
+            prepare_runtime=False,
+        )
+        self.assertEqual(Path(daemon_ih.cacert_pem_path).read_bytes(), orig_pem)
+        self.assertEqual(Path(daemon_ih.conf_yaml_path).read_bytes(), orig_conf)
+        self.assertEqual(probe_ih.spki_pin_b64, daemon_ih.spki_pin_b64)
+
+        bad_inputs = Path(self.tmp_dir) / 'bad-inputs'
+        bad_inputs.mkdir()
+        shutil.copyfile(daemon_ih.cacert_jks_path, bad_inputs / 'cacert.jks')
+        shutil.copyfile(daemon_ih.cacert_pem_path, bad_inputs / 'cacert.pem')
+        with self.assertRaises(RuntimeError):
+            InputsHandler(
+                inputs_dir=str(bad_inputs),
+                gateway_dir=str(gateway_dir),
+                runtime_dir=str(Path(self.tmp_dir) / 'bad-runtime'),
+                prepare_runtime=True,
+            )
+
+    def test_oneshot_cli_modes_preserve_live_gateway_and_skip_health_server(self):
+        if not shutil.which('keytool'):
+            self.skipTest('keytool not installed in local environment')
+
+        inputs_dir = Path(self.tmp_dir) / 'inputs'
+        gateway_dir = Path(self.tmp_dir) / 'gw'
+        runtime_dir = Path(self.tmp_dir) / 'runtime'
+        inputs_dir.mkdir()
+        gateway_dir.mkdir()
+        daemon_ih = InputsHandler(
+            inputs_dir=str(inputs_dir),
+            gateway_dir=str(gateway_dir),
+            runtime_dir=str(runtime_dir),
+            prepare_runtime=True,
+        )
+        orig_pem = Path(daemon_ih.cacert_pem_path).read_bytes()
+
+        env_vars = {
+            'IBEAM_INPUTS_DIR': str(inputs_dir),
+            'IBEAM_GATEWAY_DIR': str(gateway_dir),
+            'IBEAM_RUNTIME_DIR': str(runtime_dir),
+            'IBEAM_OUTPUTS_DIR': str(Path(self.tmp_dir) / 'outputs'),
+            'IBEAM_CHROME_DRIVER_PATH': '/usr/bin/chromedriver',
+        }
+        with mock.patch.dict(os.environ, env_vars, clear=False):
+            for flag in ('--check', '--tickle', '--authenticate', '--kill'):
+                with (
+                    mock.patch('sys.argv', ['ibeam_starter.py', flag]),
+                    mock.patch('ibeam.ibeam_starter.new_health_server', create=True) as _,
+                    mock.patch('ibeam.src.gateway_client.new_health_server') as health_srv,
+                    mock.patch('ibeam.ibeam_starter.HttpHandler') as http_cls,
+                    mock.patch('ibeam.ibeam_starter.StrategyHandler') as strat_cls,
+                    mock.patch('ibeam.ibeam_starter.ProcessHandler') as proc_cls,
+                ):
+                    http_inst = http_cls.return_value
+                    http_inst.get_status.return_value = Status(running=True, session=True, connected=True, authenticated=True)
+                    http_inst.tickle.return_value = Status(running=True)
+                    strat_cls.return_value.try_authenticating.return_value = (True, False, Status(authenticated=True))
+                    proc_cls.return_value.kill_gateway.return_value = True
+
+                    rc = ibeam_starter.main()
+                    self.assertEqual(rc, 0)
+                    health_srv.assert_not_called()
+                    http_inst.logout.assert_not_called()
+                    if flag != '--kill':
+                        proc_cls.return_value.kill_gateway.assert_not_called()
+
+        self.assertEqual(Path(daemon_ih.cacert_pem_path).read_bytes(), orig_pem)
 
 
 if __name__ == '__main__':

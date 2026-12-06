@@ -50,7 +50,11 @@ def initialize(
 def set_level_for_all(logger, level):
     logger.setLevel(level)
     for handler in logger.handlers:
-        handler.setLevel(level)
+        # Keep stderr handler restricted to WARNING+ so -v doesn't duplicate INFO/DEBUG output.
+        if getattr(handler, 'stream', None) is sys.stderr:
+            handler.setLevel(max(level, logging.WARNING))
+        else:
+            handler.setLevel(level)
 
 
 class DailyRotatingFileHandler(logging.FileHandler):

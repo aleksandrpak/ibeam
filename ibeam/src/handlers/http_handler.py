@@ -85,8 +85,12 @@ class HttpHandler:
         route_accounts: str,
         request_timeout: int,
     ):
+        normalized_base = base_url.strip().rstrip('/')
+        if not normalized_base.lower().startswith('https://'):
+            raise ValueError(f'IBEAM_GATEWAY_BASE_URL must use https:// (got {base_url!r})')
+
         self.inputs_handler = inputs_handler
-        self.base_url = base_url.rstrip('/')
+        self.base_url = normalized_base
         self.route_validate = route_validate
         self.route_tickle = route_tickle
         self.route_logout = route_logout

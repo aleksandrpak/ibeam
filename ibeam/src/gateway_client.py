@@ -25,8 +25,10 @@ class GatewayClient:
         health_server_port: int,
         maintenance_interval: int,
         request_retries: int,
+        start_health_server: bool = True,
     ):
         self._should_shutdown = False
+        self._stop_requested = False
         self._stop_event = threading.Event()
         self._scheduler = None
 
@@ -37,10 +39,14 @@ class GatewayClient:
         self.maintenance_interval = maintenance_interval
         self.request_retries = request_retries
 
-        self._health_server = new_health_server(
-            port=self.health_server_port,
-            check_ready=self.is_ready,
-            get_shutdown_status=self.get_shutdown_status,
+        self._health_server = (
+            new_health_server(
+                port=self.health_server_port,
+                check_ready=self.is_ready,
+                get_shutdown_status=self.get_shutdown_status,
+            )
+            if start_health_server
+            else None
         )
 
     @property
@@ -62,13 +68,15 @@ class GatewayClient:
         )
 
     def request_stop(self):
-        self._stop_event.set()
+        # Signal handlers may interrupt main wait loops; keep this lock-free.
+        self._stop_requested = True
 
     def start_and_authenticate(self, request_retries: int = 1) -> tuple[bool, bool, Status]:
         self.process_handler.start_gateway()
         success, shutdown, status = self.strategy_handler.try_authenticating(request_retries=request_retries)
         if shutdown:
             self._should_shutdown = True
+            self._stop_requested = True
             self._stop_event.set()
         return success, shutdown, status
 
@@ -83,8 +91,9 @@ class GatewayClient:
         _LOGGER.info(f'Starting Gateway maintenance loop (interval={self.maintenance_interval}s)')
         self._scheduler.start()
         try:
-            while not self._stop_event.wait(timeout=1.0):
-                pass
+            while not self._stop_requested:
+                if self._stop_event.wait(timeout=0.5):
+                    break
         except KeyboardInterrupt:
             _LOGGER.info('Interrupted; shutting down')
         finally:
@@ -97,6 +106,7 @@ class GatewayClient:
         if shutdown:
             _LOGGER.critical('Critical Gateway error encountered; stopping maintenance loop')
             self._should_shutdown = True
+            self._stop_requested = True
             self._stop_event.set()
             return
         if success:
@@ -105,6 +115,7 @@ class GatewayClient:
                 _LOGGER.warning('SSO validation returned False while extending Gateway session')
 
     def shutdown(self):
+        self._stop_requested = True
         self._stop_event.set()
         if self._scheduler is not None:
             try:
