@@ -1,146 +1,130 @@
 import logging
-import sys
-import time
-
+import threading
 from pathlib import Path
-from apscheduler.executors.pool import ThreadPoolExecutor, ProcessPoolExecutor
+
+from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
-from ibeam.src.health_server import new_health_server
 from ibeam.src.handlers.http_handler import HttpHandler, Status
 from ibeam.src.handlers.process_handler import ProcessHandler
 from ibeam.src.handlers.strategy_handler import StrategyHandler
-
-sys.path.insert(0, str(Path(__file__).parent.parent))
+from ibeam.src.health_server import new_health_server
 
 _LOGGER = logging.getLogger('ibeam.' + Path(__file__).stem)
 
-class GatewayClient():
 
-    def __init__(self,
-                 http_handler: HttpHandler,
-                 strategy_handler: StrategyHandler,
-                 process_handler: ProcessHandler,
-                 health_server_port: int,
-                 spawn_new_processes: bool,
-                 maintenance_interval: int,
-                 request_retries: int,
-                 active:bool=True,
-                 ):
+class GatewayClient:
+    """Coordinates Gateway process lifecycle, periodic maintenance, and read-only health server."""
 
+    def __init__(
+        self,
+        http_handler: HttpHandler,
+        strategy_handler: StrategyHandler,
+        process_handler: ProcessHandler,
+        health_server_port: int,
+        maintenance_interval: int,
+        request_retries: int,
+    ):
         self._should_shutdown = False
+        self._stop_event = threading.Event()
+        self._scheduler = None
 
         self.http_handler = http_handler
         self.strategy_handler = strategy_handler
         self.process_handler = process_handler
-
         self.health_server_port = health_server_port
-        self.spawn_new_processes = spawn_new_processes
         self.maintenance_interval = maintenance_interval
         self.request_retries = request_retries
 
-        self._concurrent_maintenance_attempts = 1
         self._health_server = new_health_server(
-            self.health_server_port,
-            self.http_handler.get_status,
-            self.get_shutdown_status,
-            self.on_activate,
-            self.on_deactivate,
+            port=self.health_server_port,
+            check_ready=self.is_ready,
+            get_shutdown_status=self.get_shutdown_status,
         )
 
-        self._active = active
+    @property
+    def should_shutdown(self) -> bool:
+        return self._should_shutdown
 
     def get_shutdown_status(self) -> bool:
         return self._should_shutdown
 
-    def start_and_authenticate(self, request_retries=1) -> (bool, bool, Status):
-        """Starts the gateway and authenticates using the credentials stored."""
+    def is_ready(self) -> bool:
+        if self._should_shutdown:
+            return False
+        status = self.http_handler.get_status()
+        return (
+            status.running
+            and status.authenticated
+            and not status.competing
+            and self.strategy_handler.account_verified
+        )
 
+    def request_stop(self):
+        self._stop_event.set()
+
+    def start_and_authenticate(self, request_retries: int = 1) -> tuple[bool, bool, Status]:
         self.process_handler.start_gateway()
-
         success, shutdown, status = self.strategy_handler.try_authenticating(request_retries=request_retries)
-        self._should_shutdown = shutdown
+        if shutdown:
+            self._should_shutdown = True
+            self._stop_event.set()
         return success, shutdown, status
 
-    def on_activate(self) -> bool:
-        if self._active:
-            return True
-
-        _LOGGER.info('Activating')
-        self._active = True
-        return True
-
-    def on_deactivate(self) -> bool:
-        if not self._active:
-            return True
-
-        _LOGGER.info('Deactivating')
-        self._active = False
-        self.http_handler.logout()
-        self.process_handler.kill_gateway()
-        return True
-
-    def build_scheduler(self):
-        if self.spawn_new_processes:
-            executors = {'default': ProcessPoolExecutor(self._concurrent_maintenance_attempts)}
-        else:
-            executors = {'default': ThreadPoolExecutor(self._concurrent_maintenance_attempts)}
-        job_defaults = {'coalesce': False, 'max_instances': self._concurrent_maintenance_attempts}
+    def _build_scheduler(self):
+        executors = {'default': ThreadPoolExecutor(1)}
+        job_defaults = {'coalesce': True, 'max_instances': 1}
         self._scheduler = BackgroundScheduler(executors=executors, job_defaults=job_defaults, timezone='UTC')
         self._scheduler.add_job(self._maintenance, trigger=IntervalTrigger(seconds=self.maintenance_interval))
 
-    def maintain(self):
-        self.build_scheduler()
-        _LOGGER.info(f'Starting maintenance with interval {self.maintenance_interval} seconds')
+    def maintain(self) -> int:
+        self._build_scheduler()
+        _LOGGER.info(f'Starting Gateway maintenance loop (interval={self.maintenance_interval}s)')
         self._scheduler.start()
         try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt as e:
-            _LOGGER.info('Keyboard interrupt, shutting down.')
-            pass
-        self._scheduler.remove_all_jobs()
-        self._scheduler.shutdown(wait=False)
-        self.shutdown()
+            while not self._stop_event.wait(timeout=1.0):
+                pass
+        except KeyboardInterrupt:
+            _LOGGER.info('Interrupted; shutting down')
+        finally:
+            self.shutdown()
+        return 1 if self._should_shutdown else 0
 
     def _maintenance(self):
-        if not self._active:
-            _LOGGER.info('Maintenance skipped, GatewayClient is not active.')
-            return
-
-        _LOGGER.info('Maintenance')
-
+        _LOGGER.debug('Running scheduled Gateway maintenance check')
         success, shutdown, status = self.start_and_authenticate(request_retries=self.request_retries)
-
         if shutdown:
-            _LOGGER.warning('Shutting IBeam down due to critical error.')
-            self._scheduler.remove_all_jobs()
-            self._scheduler.shutdown(False)
-            if self._health_server:
-                self._health_server.shutdown()
-        elif success:
-            _LOGGER.info(f'Gateway running and authenticated, session id: {status.session_id}, server name: {status.server_name}')
-            validate_success = self.http_handler.validate()
-            if not validate_success:
-                _LOGGER.warning(f'Validation result is False when IBeam attempted to extend the SSO token. This could indicate token authentication issues.')
+            _LOGGER.critical('Critical Gateway error encountered; stopping maintenance loop')
+            self._should_shutdown = True
+            self._stop_event.set()
+            return
+        if success:
+            _LOGGER.info(f'Gateway authenticated (server_name={status.server_name})')
+            if not self.http_handler.validate():
+                _LOGGER.warning('SSO validation returned False while extending Gateway session')
 
     def shutdown(self):
-        if self._health_server:
-            self._health_server.shutdown()
+        self._stop_event.set()
+        if self._scheduler is not None:
+            try:
+                self._scheduler.remove_all_jobs()
+                self._scheduler.shutdown(wait=False)
+            except Exception:
+                pass
+            self._scheduler = None
 
-    def __getstate__(self):
-        state = self.__dict__.copy()
+        if self._health_server is not None:
+            try:
+                self._health_server.shutdown()
+                self._health_server.server_close()
+            except Exception:
+                pass
+            self._health_server = None
 
-        # APS schedulers and health_server can't be pickled
-        del state['_scheduler']
-        del state['_health_server']
-        return state
+        try:
+            self.http_handler.logout()
+        except Exception:
+            pass
 
-    def __setstate__(self, state):
-        self.__dict__.update(state)
-        self.build_scheduler()
-
-    @property
-    def active(self):
-        return self._active
+        self.process_handler.kill_gateway()

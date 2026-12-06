@@ -4,15 +4,12 @@ from selenium.common import StaleElementReferenceException, WebDriverException
 from selenium.webdriver.remote.webelement import WebElement
 
 
-class text_to_be_present_in_element(object):
-    """ An expectation for checking if the given text is present in the
-    specified element.
-    locator, text
-    """
+class text_to_be_present_in_element:
+    """Wait condition succeeding when `text_` appears in any matching locator element."""
 
     def __init__(self, locators, text_):
         if not isinstance(locators, list):
-            locators = locators
+            locators = [locators]
         self.locators = locators
         self.text = text_
 
@@ -28,9 +25,7 @@ class text_to_be_present_in_element(object):
 
 
 def any_of(*expected_conditions):
-    """ An expectation that any of multiple expected conditions is true.
-    Equivalent to a logical 'OR'.
-    Returns results of the first matching condition, or False if none do. """
+    """Return the first truthy condition result across all expected conditions."""
 
     def any_of_condition(driver) -> Union[WebElement, bool]:
         for expected_condition in expected_conditions:

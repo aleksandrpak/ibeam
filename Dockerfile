@@ -1,54 +1,74 @@
-FROM python:3.11-slim-bookworm
+# Hardened multi-stage image for aleksandrpak/ibeam (linux/arm64 + linux/amd64).
+FROM docker.io/library/debian:bookworm-slim AS cpgw
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    unzip \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL -o /tmp/clientportal.gw.zip https://download2.interactivebrokers.com/portal/clientportal.gw.zip \
+    && echo "2f2d380b2f9424520ff5f9c11fe45e82ef39459329ac056258a3274bea6f76f9  /tmp/clientportal.gw.zip" | sha256sum -c - \
+    && unzip -q /tmp/clientportal.gw.zip -d /srv/clientportal.gw \
+    && rm -rf /tmp/clientportal.gw.zip \
+       /srv/clientportal.gw/bin/run.bat \
+       /srv/clientportal.gw/root/demo.zip \
+       /srv/clientportal.gw/root/webapps/demo \
+       /srv/clientportal.gw/root/vertx.jks \
+       /srv/clientportal.gw/root/conf*.yaml \
+       /srv/clientportal.gw/root/logback.xml \
+    && mkdir -p /srv/clientportal.gw/root
+
+FROM docker.io/library/python:3.11-slim-bookworm AS py-builder
+
+COPY requirements.txt /tmp/requirements.txt
+RUN python -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt \
+    && /opt/venv/bin/pip uninstall -y pip setuptools wheel \
+    && rm -rf /tmp/requirements.txt
+
+FROM docker.io/library/python:3.11-slim-bookworm AS runtime
 
 ENV PATH="/opt/venv/bin:$PATH" \
     JAVA_HOME="/usr/lib/jvm/default-java" \
-    USER_ID="1000" \
-    GROUP_ID="1000" \
-    USER_NAME="basic_user" \
-    GROUP_NAME="basic_group" \
+    HOME="/tmp/ibeam-home" \
+    PYTHONDONTWRITEBYTECODE="1" \
+    PYTHONUNBUFFERED="1" \
+    SE_OFFLINE="true" \
     SRC_ROOT="/srv/ibeam" \
-    OUTPUTS_DIR="/srv/outputs" \
+    IBEAM_INPUTS_DIR="/srv/inputs/" \
+    IBEAM_RUNTIME_DIR="/tmp/ibeam-runtime" \
+    IBEAM_OUTPUTS_DIR="/tmp/ibeam-outputs" \
     IBEAM_GATEWAY_DIR="/srv/clientportal.gw" \
+    IBEAM_CHROME_BINARY_PATH="/usr/bin/chromium" \
     IBEAM_CHROME_DRIVER_PATH="/usr/bin/chromedriver" \
-    PYTHONPATH="${PYTHONPATH}:/srv:/srv/ibeam"
+    IBEAM_DISABLE_DEV_SHM_USAGE="true" \
+    IBEAM_SECRETS_SOURCE="fs" \
+    IBEAM_LOG_TO_FILE="false" \
+    PYTHONPATH="/srv:/srv/ibeam"
 
-COPY requirements.txt /srv/requirements.txt
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    default-jre-headless \
+    chromium \
+    chromium-driver \
+    ca-certificates \
+    fonts-liberation \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 ibeam \
+    && useradd --uid 10001 --gid 10001 --home-dir /tmp/ibeam-home --no-create-home --shell /usr/sbin/nologin ibeam \
+    && mkdir -p /srv/inputs /srv/ibeam /srv/clientportal.gw
 
-RUN \
-    # Create python virtual environment and required directories
-    python -m venv /opt/venv && \
-    mkdir -p /usr/share/man/man1 $OUTPUTS_DIR $IBEAM_GATEWAY_DIR $SRC_ROOT && \
-    # Create basic user
-    addgroup --gid $GROUP_ID $GROUP_NAME && \
-    adduser --disabled-password --gecos "" --uid $USER_ID --gid $GROUP_ID --shell /bin/bash $USER_NAME && \
-    # Install apt packages
-    apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y default-jre dbus-x11 xfonts-base xfonts-100dpi \
-        xfonts-75dpi xfonts-scalable xorg xvfb gtk2-engines-pixbuf nano curl iputils-ping \
-        chromium chromium-driver build-essential && \
-    # Install python packages
-    pip install --upgrade pip setuptools wheel && \
-    pip install -r /srv/requirements.txt && \
-    # Remove packages and package lists
-    apt-get purge -y --auto-remove build-essential && \
-    rm -rf /var/lib/apt/lists/*
+COPY --from=py-builder /opt/venv /opt/venv
+COPY --from=cpgw /srv/clientportal.gw /srv/clientportal.gw
+COPY ibeam /srv/ibeam
 
-COPY copy_cache/clientportal.gw $IBEAM_GATEWAY_DIR
-COPY ibeam $SRC_ROOT
+RUN chown -R root:root /opt/venv /srv/ibeam /srv/clientportal.gw /srv/inputs \
+    && chmod -R a-w /opt/venv /srv/ibeam /srv/clientportal.gw \
+    && chmod 0755 /srv/inputs
 
-RUN \
-    # Create environment activation script
-    echo "/opt/venv/bin/activate" >> $SRC_ROOT/activate.sh && \
-    # Update file ownership and permissions
-    chown -R $USER_NAME:$GROUP_NAME $SRC_ROOT $OUTPUTS_DIR $IBEAM_GATEWAY_DIR && \
-    chmod 744 /opt/venv/bin/activate /srv/ibeam/run.sh $SRC_ROOT/activate.sh
+WORKDIR /srv/ibeam
+USER 10001:10001
 
-WORKDIR $SRC_ROOT
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["/opt/venv/bin/python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"IBEAM_HEALTH_SERVER_PORT\", \"5001\")}/livez', timeout=3).read()"]
 
-USER $USER_NAME
-
-#CMD python ./ibeam_starter.py
-#ENTRYPOINT ["/srv/ibeam/run.sh"]
-#ENTRYPOINT ["bash"]
-#CMD ["/srv/ibeam/run.sh"]
 CMD ["python", "ibeam_starter.py"]

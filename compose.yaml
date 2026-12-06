@@ -1,11 +1,23 @@
 services:
   ibeam:
-    image: voyz/ibeam
-    container_name: ibeam
-    env_file:
-      - env.list
+    build: .
+    image: localhost/ibeam-audited:local
+    container_name: ibeam-paper
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=256m,nosuid,nodev
+    mem_limit: 768m
+    pids_limit: 256
+    environment:
+      - IBEAM_SECRETS_SOURCE=fs
+      - IBEAM_ACCOUNT=/run/secrets/ibeam_account
+      - IBEAM_PASSWORD=/run/secrets/ibeam_password
+      - IBEAM_USE_PAPER_ACCOUNT=true
+      - IBEAM_EXPECTED_ACCOUNT_PREFIX=DU
     ports:
-      - 127.0.0.1:5000:5000
-      - 127.0.0.1:5001:5001
-    network_mode: bridge # Required due to clientportal.gw IP restrictions
-    restart: 'no' # Prevents IBEAM_MAX_FAILED_AUTH from being exceeded
+      - "127.0.0.1:5002:5000"
+    restart: "no"

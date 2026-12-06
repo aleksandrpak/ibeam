@@ -1,243 +1,221 @@
 import logging
 import time
 from pathlib import Path
+from typing import Callable
 
-from ibeam.src.handlers.http_handler import Status, HttpHandler
+from ibeam.src.handlers.http_handler import HttpHandler, Status
 from ibeam.src.handlers.login_handler import LoginHandler
 from ibeam.src.handlers.process_handler import ProcessHandler
 
 _LOGGER = logging.getLogger('ibeam.' + Path(__file__).stem)
 
+_ALLOWED_PREFIXES = ('', 'DU', 'U')
 
-def condition_authenticated_true(status:Status) -> bool:
-    # unhappy cases, we don't need to keep on retrying
+
+def condition_authenticated_true(status: Status) -> bool:
     if not status.running or not status.session:
         return True
+    return bool(status.authenticated)
 
-    # happy case, wa don't need to keep on retrying
-    if status.authenticated:
-        return True
 
-    return False
+class StrategyHandler:
+    """Maintains an authenticated Gateway session and enforces DU vs U account isolation."""
 
-def condition_logged_out(status:Status) -> bool:
-    # unhappy cases, we don't need to keep on retrying
-    if not status.running or not status.session or status.competing:
-        return True
+    def __init__(
+        self,
+        http_handler: HttpHandler,
+        login_handler: LoginHandler,
+        process_handler: ProcessHandler,
+        reauthenticate_wait: int,
+        restart_failed_sessions: bool,
+        restart_wait: int,
+        max_reauthenticate_retries: int,
+        max_status_check_retries: int,
+        expected_account_prefix: str = '',
+    ):
+        normalized_prefix = expected_account_prefix.strip().upper()
+        if normalized_prefix not in _ALLOWED_PREFIXES:
+            raise ValueError(
+                f'Unsupported IBEAM_EXPECTED_ACCOUNT_PREFIX: {expected_account_prefix!r}; allowed: {_ALLOWED_PREFIXES}'
+            )
 
-    # happy case, wa don't need to keep on retrying
-    if not status.connected and not status.authenticated:
-        return True
-
-    return False
-
-def condition_not_competing(status:Status) -> bool:
-    # unhappy cases, we don't need to keep on retrying
-    if not status.running or not status.session:
-        return True
-
-    # happy case, wa don't need to keep on retrying
-    if not status.competing and status.connected and status.authenticated:
-        return True
-
-    return False
-
-class StrategyHandler():
-
-    def __init__(self,
-                 http_handler:HttpHandler,
-                 login_handler:LoginHandler,
-                 process_handler:ProcessHandler,
-                 authentication_strategy:str,
-                 reauthenticate_wait:int,
-                 restart_failed_sessions:bool,
-                 restart_wait:int,
-                 max_reauthenticate_retries:int,
-                 max_status_check_retries:int,
-                 ):
         self.http_handler = http_handler
         self.login_handler = login_handler
         self.process_handler = process_handler
-        self.authentication_strategy = authentication_strategy
         self.reauthenticate_wait = reauthenticate_wait
         self.restart_failed_sessions = restart_failed_sessions
         self.restart_wait = restart_wait
         self.max_reauthenticate_retries = max_reauthenticate_retries
         self.max_status_check_retries = max_status_check_retries
+        self.expected_account_prefix = normalized_prefix
+        self._account_verified = normalized_prefix == ''
 
-    def try_authenticating(self, request_retries=1) -> (bool, bool, Status):
+    @property
+    def account_verified(self) -> bool:
+        return self._account_verified
 
+    def invalidate_account_verification(self):
+        if self.expected_account_prefix:
+            self._account_verified = False
+
+    def _matches_expected_mode(self, accounts: list[str]) -> bool:
+        if not accounts:
+            return False
+        if self.expected_account_prefix == 'DU':
+            return all(a.startswith('DU') and len(a) >= 3 for a in accounts)
+        if self.expected_account_prefix == 'U':
+            return all((a.startswith('U') or a.startswith('F')) and not a.startswith('DU') for a in accounts)
+        return True
+
+    def verify_account_prefix(self) -> tuple[bool, bool]:
+        """Verifies Gateway accounts match expected_account_prefix. Returns (verified, critical_mismatch)."""
+        if not self.expected_account_prefix:
+            self._account_verified = True
+            return True, False
+
+        for attempt in range(3):
+            try:
+                accounts = self.http_handler.get_accounts()
+            except Exception as exc:
+                _LOGGER.warning(
+                    f'Failed querying Gateway accounts (attempt {attempt + 1}/3): {type(exc).__name__}'
+                )
+                accounts = None
+
+            if accounts:
+                if self._matches_expected_mode(accounts):
+                    self._account_verified = True
+                    _LOGGER.info(
+                        f'Verified Gateway account isolation (expected_prefix={self.expected_account_prefix}, count={len(accounts)})'
+                    )
+                    return True, False
+
+                self._account_verified = False
+                _LOGGER.critical(
+                    f'Account isolation violation: authenticated Gateway accounts do not match expected prefix {self.expected_account_prefix}; '
+                    'logging out and shutting down.'
+                )
+                self._logout()
+                self.process_handler.kill_gateway()
+                return False, True
+
+            if attempt < 2:
+                time.sleep(1)
+
+        self._account_verified = False
+        _LOGGER.warning('Gateway /iserver/accounts did not return accounts; keeping /readyz unready')
+        return False, False
+
+    def try_authenticating(self, request_retries: int = 1) -> tuple[bool, bool, Status]:
         status = self.http_handler.get_status(max_attempts=request_retries)
-        if status.authenticated and not status.competing:  # running, authenticated and not competing
-            return True, False, status
+        if status.authenticated and not status.competing:
+            verified, critical = self.verify_account_prefix()
+            if critical:
+                return False, True, status
+            return verified, False, status
 
+        self.invalidate_account_verification()
         _LOGGER.info(str(status))
 
-        if not status.running:  # no gateway running
+        if not status.running:
             _LOGGER.error('Cannot communicate with the Gateway. Consider increasing IBEAM_GATEWAY_STARTUP')
             return False, False, status
-        else:
-            _LOGGER.info(f'Authentication strategy: "{self.authentication_strategy}"')
 
-            if self.authentication_strategy == 'A':
-                return self._authentication_strategy_A(status, request_retries)
-            elif self.authentication_strategy == 'B':
-                return self._authentication_strategy_B(status, request_retries)
-            else:
-                _LOGGER.error(f'Unknown authentication strategy: "{self.authentication_strategy}". Defaulting to strategy A.')
-                return self._authentication_strategy_A(status, request_retries)
-
-    def _authentication_strategy_A(self, status:Status, request_retries=1) -> (bool, bool, Status):
-        if status.session:
-            if not status.connected or status.competing:
-                _LOGGER.info('Competing Gateway session found, restarting and logging in...')
-                self._logout()
-
-            _LOGGER.info('Gateway session found but not authenticated, logging in...')
-        else:
-            _LOGGER.info('No active sessions, logging in...')
-
-        success, shutdown = self.login_handler.login()
-        _LOGGER.info(f'Logging in {"succeeded" if success else "failed"}')
-        if shutdown:
-            return False, True, status
-        if not success:
-            return False, False, status
-
-        time.sleep(3)  # buffer for session to be authenticated
-
-        # double check if authenticated
-        status = self.http_handler.get_status(max_attempts=max(request_retries, 2))
-        if not status.authenticated:
-            if status.session:
-                _LOGGER.error('Logging in succeeded, but active session is still not authenticated')
-                self.http_handler.reauthenticate()
-
-                if self.reauthenticate_wait > 0:
-                    _LOGGER.info(f'Waiting {self.reauthenticate_wait} seconds to reauthenticate before restarting.')
-                    time.sleep(self.reauthenticate_wait)
-
-                if self.restart_failed_sessions:
-                    _LOGGER.info('Logging out and reattempting full authentication')
-                    self._logout()
-                    return self.try_authenticating(request_retries=request_retries)
-            elif status.running:
-                _LOGGER.error('Logging in succeeded but there are still no active sessions')
-            else:
-                _LOGGER.error('Logging in succeeded but now cannot communicate with the Gateway')
-            return False, False, status
-        elif not status.connected or status.competing:
-            _LOGGER.info('Logging in succeeded, session is authenticated but competing, reauthenticating...')
-            self.http_handler.reauthenticate()
-            time.sleep(self.restart_wait)
-            return False, False, status
-
-        return True, False, status
-
-    def _authentication_strategy_B(self, status:Status, request_retries=1) -> (bool, bool, Status):
         if not status.session:
-            _LOGGER.info('No active sessions, logging in...')
+            _LOGGER.info('No active Gateway sessions, starting browser login...')
             return self._log_in(status)
 
-        elif not status.connected or status.competing:
-            _LOGGER.info('Competing or disconnected Gateway session found, logging out and reauthenticating...')
+        if not status.connected or status.competing:
+            _LOGGER.info('Competing or disconnected Gateway session found; logging out and reauthenticating...')
             return self._reauthenticate(status, first_logout=True)
-        else:
-            _LOGGER.info('Active session found but not authenticated, reauthenticating...')
-            return self._reauthenticate(status)
 
-    def _log_in(self, status):
+        _LOGGER.info('Active session found but not authenticated; reauthenticating...')
+        return self._reauthenticate(status)
+
+    def _log_in(self, status: Status) -> tuple[bool, bool, Status]:
         try:
             success, shutdown = self.login_handler.login()
-            _LOGGER.info(f'Logging in {"succeeded" if success else "failed"}')
-
+            _LOGGER.info(f'Browser login {"succeeded" if success else "failed"}')
             if not success or shutdown:
                 return False, shutdown, status
-        except Exception as e:
-            _LOGGER.exception(f'Error logging in: {e}')
+        except Exception as exc:
+            _LOGGER.error(f'Error during browser login: {type(exc).__name__}')
             return False, False, status
 
         return self._post_authentication()
 
-    def _reauthenticate(self, status, first_logout=False):
+    def _reauthenticate(self, status: Status, first_logout: bool = False) -> tuple[bool, bool, Status]:
         try:
             if first_logout:
                 self._logout()
             self.http_handler.reauthenticate()
-        except Exception as e:
-            _LOGGER.exception(f'Error reauthenticating: {e}')
+        except Exception as exc:
+            _LOGGER.error(f'Error triggering Gateway reauthenticate: {type(exc).__name__}')
             return False, False, status
 
         return self._post_authentication()
+
     def _logout(self):
         try:
-            logout_response = self.http_handler.logout()
-            logout_success = logout_response.read().decode('utf8') == '{"status":true}'
-            _LOGGER.info(f'Gateway logout {"successful" if logout_success else "unsuccessful"}')
-        except Exception as e:
-            _LOGGER.exception(f'Exception logging out: {e}')
+            ok = self.http_handler.logout()
+            _LOGGER.info(f'Gateway logout {"successful" if ok else "unsuccessful"}')
+        except Exception as exc:
+            _LOGGER.warning(f'Gateway logout skipped/failed: {type(exc).__name__}')
 
-    def _post_authentication(self):
-        """This method double-checks that the authentication was successful, and if not, reauthenticates"""
-
-        # if we only just logged in and succeeded, this will not reauthenticate but only check status
+    def _post_authentication(self) -> tuple[bool, bool, Status]:
         status = self._repeatedly_reauthenticate(self.max_reauthenticate_retries, condition_authenticated_true)
 
         if not status.running or not status.session or not status.connected or status.competing or not status.authenticated:
-            _LOGGER.error(f'Repeatedly reauthenticating failed {self.max_reauthenticate_retries} times. Killing the Gateway and restarting the authentication process.')
-
-            try:
-                success = self.process_handler.kill_gateway()
-            except Exception as e:
-                _LOGGER.exception(f'Error killing the Gateway: {e}')
-                success = False
-
-            if not success:
-                _LOGGER.error(f'Killing the Gateway process failed')
-
+            _LOGGER.error(
+                f'Reauthentication failed after {self.max_reauthenticate_retries} retries; restarting Gateway.'
+            )
+            self.invalidate_account_verification()
+            self.process_handler.kill_gateway()
             return False, False, status
 
-        self.http_handler.initialise()
+        try:
+            self.http_handler.initialise()
+        except Exception as exc:
+            _LOGGER.warning(f'Gateway ssodh/init failed: {type(exc).__name__}')
+            self.invalidate_account_verification()
+            return False, False, status
 
-        return True, False, status
+        verified, critical = self.verify_account_prefix()
+        if critical:
+            return False, True, status
+        return verified, False, status
 
-
-    def _repeatedly_check_status(self, max_attempts=1, condition:callable=condition_authenticated_true):
-        if not callable(condition):
-            raise ValueError(f'Condition must be a callable, found: "{type(condition)}": {condition}')
-
-        status = None
-
-        for attempt in range(max_attempts):
+    def _repeatedly_check_status(
+        self,
+        max_attempts: int = 1,
+        condition: Callable[[Status], bool] = condition_authenticated_true,
+    ) -> Status:
+        status = Status()
+        for attempt in range(max(max_attempts, 1)):
             status = self.http_handler.get_status()
-
             if condition(status):
                 return status
-
             if attempt < max_attempts - 1:
                 time.sleep(1)
-                if attempt == 0:
-                    _LOGGER.info(f'Repeating status check attempts another {max_attempts - attempt - 1} times')
-
-        _LOGGER.info(f'Max status check retries reached after {max_attempts} attempts. Consider increasing the retries by setting IBEAM_MAX_STATUS_CHECK_RETRIES environment variable')
+        _LOGGER.info(f'Max status check retries ({max_attempts}) reached')
         return status
 
-    def _repeatedly_reauthenticate(self, max_attempts=1, condition:callable=condition_authenticated_true):
-        if not callable(condition):
-            raise ValueError(f'Condition must be a callable, found: "{type(condition)}": {condition}')
-
-        status = None
-
-        for attempt in range(max_attempts):
+    def _repeatedly_reauthenticate(
+        self,
+        max_attempts: int = 1,
+        condition: Callable[[Status], bool] = condition_authenticated_true,
+    ) -> Status:
+        status = Status()
+        for attempt in range(max(max_attempts, 1)):
             status = self._repeatedly_check_status(self.max_status_check_retries, condition)
             _LOGGER.info(str(status))
-
             if condition(status):
                 return status
-
             if attempt < max_attempts - 1:
-                self.http_handler.reauthenticate()
-                _LOGGER.info(f'Repeated reauthentication attempt number {attempt + 2}')
-
-        _LOGGER.info(f'Max reauthenticate retries reached after {max_attempts} attempts. Consider increasing the retries by setting IBEAM_MAX_REAUTHENTICATE_RETRIES environment variable')
+                try:
+                    self.http_handler.reauthenticate()
+                except Exception as exc:
+                    _LOGGER.warning(f'Reauthenticate call failed: {type(exc).__name__}')
+                _LOGGER.info(f'Reauthentication retry {attempt + 2}/{max_attempts}')
+        _LOGGER.info(f'Max reauthenticate retries ({max_attempts}) reached')
         return status
