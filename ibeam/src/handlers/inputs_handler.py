@@ -1,4 +1,5 @@
 import base64
+import copy
 import hashlib
 import logging
 import os
@@ -88,27 +89,46 @@ class InputsHandler:
         inputs_dir: str,
         gateway_dir: str,
         runtime_dir: str = '/tmp/ibeam-runtime',
+        prepare_runtime: bool = True,
     ):
         self._inputs_dir = Path(inputs_dir)
         self._gateway_dir = Path(gateway_dir)
         self._runtime_dir = Path(runtime_dir)
         self._conf_dir = self._runtime_dir / 'conf'
 
-        self._runtime_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(self._runtime_dir, 0o700)
-        self._conf_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(self._conf_dir, 0o700)
-
         self._cacert_jks_path = str(self._conf_dir / 'cacert.jks')
         self._cacert_pem_path = str(self._conf_dir / 'cacert.pem')
         self._conf_yaml_path = str(self._conf_dir / 'conf.yaml')
         self._logback_xml_path = str(self._conf_dir / 'logback.xml')
+
+        if not prepare_runtime:
+            self._spki_pin = self._load_existing_spki_pin()
+            return
+
+        self._runtime_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self._runtime_dir, 0o700)
+        self._conf_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self._conf_dir, 0o700)
 
         generated_pwd = self._prepare_tls_certificates()
         self._spki_pin = self._compute_spki_pin_b64(Path(self._cacert_pem_path))
         self._write_hardened_conf_yaml(generated_pwd)
         Path(self._logback_xml_path).write_text(_HARDENED_LOGBACK_XML, encoding='utf-8')
         os.chmod(self._logback_xml_path, 0o600)
+
+    def _load_existing_spki_pin(self) -> str:
+        runtime_pem = Path(self._cacert_pem_path)
+        if runtime_pem.is_file():
+            return self._compute_spki_pin_b64(runtime_pem)
+
+        inputs_jks = self._inputs_dir / 'cacert.jks'
+        inputs_pem = self._inputs_dir / 'cacert.pem'
+        if inputs_jks.is_file() and inputs_pem.is_file():
+            self._cacert_jks_path = str(inputs_jks)
+            self._cacert_pem_path = str(inputs_pem)
+            return self._compute_spki_pin_b64(inputs_pem)
+
+        return ''
 
     def _prepare_tls_certificates(self) -> str | None:
         inputs_jks = self._inputs_dir / 'cacert.jks'
@@ -211,29 +231,35 @@ class InputsHandler:
         source_conf = self._inputs_dir / 'conf.yaml'
         if source_conf.is_file():
             _LOGGER.info('Loading custom conf.yaml from IBEAM_INPUTS_DIR')
-            loaded = yaml.safe_load(source_conf.read_text(encoding='utf-8')) or {}
+            loaded = yaml.safe_load(source_conf.read_text(encoding='utf-8'))
+            if loaded is None:
+                loaded = {}
             if not isinstance(loaded, dict):
                 raise RuntimeError('Invalid conf.yaml: top-level mapping expected')
             conf = loaded
         else:
-            conf = dict(_DEFAULT_CONF)
+            conf = copy.deepcopy(_DEFAULT_CONF)
 
-        # Remove unsafe defaults even if present in mounted conf.yaml.
+        # Enforce hardened Gateway settings even if overridden in a mounted conf.yaml.
         conf.pop('webApps', None)
-        cors = conf.get('cors')
-        if isinstance(cors, dict) and cors.get('origin.allowed') == '*':
-            cors['origin.allowed'] = ''
-            cors['allowOrigin'] = False
+        conf['cors'] = {
+            'allowOrigin': False,
+            'allowCredentials': False,
+        }
 
         if generated_pwd is not None:
             conf['listenSsl'] = True
             conf['sslCert'] = self._cacert_jks_path
             conf['sslPwd'] = generated_pwd
         else:
-            # Mounted cert pair uses runtime_dir copy; require custom conf sslCert if named differently.
+            ssl_pwd = conf.get('sslPwd')
+            if not isinstance(ssl_pwd, str) or not ssl_pwd.strip():
+                raise RuntimeError('Mounted cacert.jks requires conf.yaml with non-empty sslPwd')
+            ssl_cert = str(conf.get('sslCert', 'cacert.jks'))
+            if ssl_cert not in ('vertx.jks', 'cacert.jks'):
+                raise RuntimeError(f'Unsupported sslCert {ssl_cert!r} with mounted cacert.jks; use cacert.jks')
             conf['listenSsl'] = True
-            if conf.get('sslCert', 'vertx.jks') in ('vertx.jks', 'cacert.jks'):
-                conf['sslCert'] = self._cacert_jks_path
+            conf['sslCert'] = self._cacert_jks_path
 
         Path(self._conf_yaml_path).write_text(
             yaml.safe_dump(conf, sort_keys=False),

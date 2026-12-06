@@ -55,11 +55,25 @@ def main() -> int:
     if args.verbose:
         logs.set_level_for_all(_LOGGER, logging.DEBUG)
 
+    is_one_shot = args.authenticate or args.check or args.tickle or args.kill
     inputs_handler = InputsHandler(
         inputs_dir=cnf.INPUTS_DIR,
         gateway_dir=cnf.GATEWAY_DIR,
         runtime_dir=cnf.RUNTIME_DIR,
+        prepare_runtime=not is_one_shot,
     )
+
+    if args.kill:
+        process_handler = ProcessHandler(
+            gateway_process_match=cnf.GATEWAY_PROCESS_MATCH,
+            gateway_dir=cnf.GATEWAY_DIR,
+            gateway_startup=cnf.GATEWAY_STARTUP,
+            verify_connection=lambda: None,
+            inputs_handler=inputs_handler,
+        )
+        killed = process_handler.kill_gateway()
+        _LOGGER.info(f'Gateway {"" if killed else "not "}killed.')
+        return 0
 
     http_handler = HttpHandler(
         inputs_handler=inputs_handler,
@@ -72,6 +86,15 @@ def main() -> int:
         route_accounts=cnf.ROUTE_ACCOUNTS,
         request_timeout=cnf.REQUEST_TIMEOUT,
     )
+
+    if args.check:
+        status = http_handler.get_status()
+        _LOGGER.info(f'Gateway status: {status.parsed_status}')
+        return 0 if status.authenticated else 1
+    if args.tickle:
+        running = http_handler.tickle().running
+        _LOGGER.info(f'Gateway {"" if running else "not "}running.')
+        return 0 if running else 1
 
     driver_factory = DriverFactory(
         driver_path=cnf.CHROME_DRIVER_PATH,
@@ -123,13 +146,16 @@ def main() -> int:
         http_handler=http_handler,
         login_handler=login_handler,
         process_handler=process_handler,
-        reauthenticate_wait=cnf.REAUTHENTICATE_WAIT,
-        restart_failed_sessions=cnf.RESTART_FAILED_SESSIONS,
-        restart_wait=cnf.RESTART_WAIT,
         max_reauthenticate_retries=cnf.MAX_REAUTHENTICATE_RETRIES,
         max_status_check_retries=cnf.MAX_STATUS_CHECK_RETRIES,
         expected_account_prefix=cnf.EXPECTED_ACCOUNT_PREFIX,
+        use_paper_account=cnf.USE_PAPER_ACCOUNT,
     )
+
+    if args.authenticate:
+        success, shutdown, _status = strategy_handler.try_authenticating()
+        _LOGGER.info(f'Gateway {"" if success else "not "}authenticated.')
+        return 0 if success and not shutdown else 1
 
     client = GatewayClient(
         http_handler=http_handler,
@@ -138,6 +164,7 @@ def main() -> int:
         health_server_port=cnf.HEALTH_SERVER_PORT,
         maintenance_interval=cnf.MAINTENANCE_INTERVAL,
         request_retries=cnf.REQUEST_RETRIES,
+        start_health_server=True,
     )
 
     def handle_signal(_signum, _frame):
@@ -146,28 +173,8 @@ def main() -> int:
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
-    if args.authenticate:
-        success, shutdown, _status = strategy_handler.try_authenticating()
-        _LOGGER.info(f'Gateway {"" if success else "not "}authenticated.')
-        client.shutdown()
-        return 0 if success and not shutdown else 1
-    if args.check:
-        status = http_handler.get_status()
-        _LOGGER.info(f'Gateway status: {status.parsed_status}')
-        client.shutdown()
-        return 0 if status.authenticated else 1
-    if args.tickle:
-        running = http_handler.tickle().running
-        _LOGGER.info(f'Gateway {"" if running else "not "}running.')
-        client.shutdown()
-        return 0 if running else 1
     if args.maintain:
         return client.maintain()
-    if args.kill:
-        killed = process_handler.kill_gateway()
-        _LOGGER.info(f'Gateway {"" if killed else "not "}killed.')
-        client.shutdown()
-        return 0
 
     success, shutdown, status = client.start_and_authenticate()
     if success:

@@ -63,8 +63,11 @@ class ProcessHandler:
     def _spawn_gateway(self) -> subprocess.Popen:
         tmp_dir = str(Path(self.inputs_handler.runtime_dir) / 'java-tmp')
         vertx_cache_dir = str(Path(self.inputs_handler.runtime_dir) / 'vertx-cache')
+        java_home_dir = str(Path(self.inputs_handler.runtime_dir) / 'java-home')
         Path(tmp_dir).mkdir(parents=True, exist_ok=True)
         Path(vertx_cache_dir).mkdir(parents=True, exist_ok=True)
+        Path(java_home_dir).mkdir(parents=True, exist_ok=True)
+        os.chmod(java_home_dir, 0o700)
 
         conf_dir = self.inputs_handler.conf_dir
         classpath = (
@@ -75,6 +78,7 @@ class ProcessHandler:
         args = [
             'java',
             '-server',
+            '-Xmx256m',
             '-Dvertx.disableDnsResolver=true',
             '-Djava.net.preferIPv4Stack=true',
             '-Dvertx.logger-delegate-factory-class-name=io.vertx.core.logging.SLF4JLogDelegateFactory',
@@ -91,7 +95,7 @@ class ProcessHandler:
         self._proc = subprocess.Popen(
             args=args,
             cwd=self.gateway_dir,
-            env=build_sanitized_child_env(tmp_dir=tmp_dir),
+            env=build_sanitized_child_env(tmp_dir=tmp_dir, home_dir=java_home_dir),
         )
         return self._proc
 
@@ -120,6 +124,9 @@ class ProcessHandler:
             return None
 
         while time.time() < deadline:
+            if self._proc is not None and self._proc.poll() is not None:
+                _LOGGER.error(f'Gateway JVM exited while waiting for HTTPS endpoint (code {self._proc.returncode})')
+                return None
             status = self.verify_connection()
             if status.running:
                 _LOGGER.info('Gateway HTTPS connection established')

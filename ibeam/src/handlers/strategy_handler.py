@@ -26,25 +26,22 @@ class StrategyHandler:
         http_handler: HttpHandler,
         login_handler: LoginHandler,
         process_handler: ProcessHandler,
-        reauthenticate_wait: int,
-        restart_failed_sessions: bool,
-        restart_wait: int,
         max_reauthenticate_retries: int,
         max_status_check_retries: int,
         expected_account_prefix: str = '',
+        use_paper_account: bool = False,
     ):
         normalized_prefix = expected_account_prefix.strip().upper()
         if normalized_prefix not in _ALLOWED_PREFIXES:
             raise ValueError(
                 f'Unsupported IBEAM_EXPECTED_ACCOUNT_PREFIX: {expected_account_prefix!r}; allowed: {_ALLOWED_PREFIXES}'
             )
+        if not normalized_prefix and use_paper_account:
+            normalized_prefix = 'DU'
 
         self.http_handler = http_handler
         self.login_handler = login_handler
         self.process_handler = process_handler
-        self.reauthenticate_wait = reauthenticate_wait
-        self.restart_failed_sessions = restart_failed_sessions
-        self.restart_wait = restart_wait
         self.max_reauthenticate_retries = max_reauthenticate_retries
         self.max_status_check_retries = max_status_check_retries
         self.expected_account_prefix = normalized_prefix
@@ -61,10 +58,13 @@ class StrategyHandler:
     def _matches_expected_mode(self, accounts: list[str]) -> bool:
         if not accounts:
             return False
+        for account in accounts:
+            if not account.isalnum() or not any(ch.isdigit() for ch in account):
+                return False
         if self.expected_account_prefix == 'DU':
             return all(a.startswith('DU') and len(a) >= 3 for a in accounts)
         if self.expected_account_prefix == 'U':
-            return all((a.startswith('U') or a.startswith('F')) and not a.startswith('DU') for a in accounts)
+            return all(a.startswith(('U', 'F')) and not a.startswith(('DU', 'DF')) for a in accounts)
         return True
 
     def verify_account_prefix(self) -> tuple[bool, bool]:

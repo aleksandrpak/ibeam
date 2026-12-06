@@ -95,12 +95,16 @@ class LoginHandler:
         use_paper_account: bool = False,
         count_timeout_as_failed: bool = True,
     ):
+        normalized_base = base_url.strip().rstrip('/')
+        if not normalized_base.lower().startswith('https://'):
+            raise ValueError(f'IBEAM_GATEWAY_BASE_URL must use https:// (got {base_url!r})')
+
         self.secrets_handler = secrets_handler
         self.two_fa_handler = two_fa_handler
         self.driver_factory = driver_factory
         self.targets = targets
 
-        self.base_url = base_url.rstrip('/')
+        self.base_url = normalized_base
         self.route_auth = route_auth
         self.two_fa_select_target = two_fa_select_target
         self.max_immediate_attempts = max_immediate_attempts
@@ -235,7 +239,7 @@ class LoginHandler:
             is_visible(targets['ERROR']),
         )
 
-    def step_error(self, error_trigger: WebElement):
+    def step_error(self, error_trigger: WebElement, driver: Optional[webdriver.Chrome] = None):
         text = (error_trigger.text or '').strip()
         _LOGGER.error(f'IBKR login error banner displayed: {text}')
 
@@ -249,6 +253,8 @@ class LoginHandler:
 
         self._record_failure('Login error banner')
         time.sleep(1)
+        if driver is not None:
+            driver.refresh()
         raise AttemptException(cause='continue')
 
     def handle_timeout_exception(self, website_version: int):
@@ -281,7 +287,7 @@ class LoginHandler:
             trigger, target = self.step_handle_ib_key_promo(driver, targets, wait_and_identify_trigger, trigger)
 
         if target == targets['ERROR']:
-            self.step_error(trigger)
+            self.step_error(trigger, driver)
         elif target == targets['SUCCESS']:
             _LOGGER.info('IBKR SSO webpage reported "Client login succeeds"')
             self.failed_attempts = 0

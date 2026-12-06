@@ -57,15 +57,6 @@ REQUEST_RETRIES = int(os.environ.get('IBEAM_REQUEST_RETRIES', 2))
 REQUEST_TIMEOUT = int(os.environ.get('IBEAM_REQUEST_TIMEOUT', 15))
 """Socket timeout in seconds for Gateway HTTP probes."""
 
-RESTART_FAILED_SESSIONS = to_bool(os.environ.get('IBEAM_RESTART_FAILED_SESSIONS', True))
-"""Whether to kill and restart the Gateway after exhausting reauthentication retries."""
-
-RESTART_WAIT = int(os.environ.get('IBEAM_RESTART_WAIT', 15))
-"""Seconds to wait after a restart trigger."""
-
-REAUTHENTICATE_WAIT = int(os.environ.get('IBEAM_REAUTHENTICATE_WAIT', 15))
-"""Seconds to wait after /reauthenticate."""
-
 HEALTH_SERVER_PORT = int(os.environ.get('IBEAM_HEALTH_SERVER_PORT', 5001))
 """Loopback health server port serving GET /livez and GET /readyz."""
 

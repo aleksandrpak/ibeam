@@ -88,16 +88,20 @@ class DriverFactory:
         child_env['SE_OFFLINE'] = 'true'
         service = Service(executable_path=self.driver_path, env=child_env)
 
+        driver: Optional[webdriver.Chrome] = None
         try:
             driver = webdriver.Chrome(options=options, service=service)
             driver.set_page_load_timeout(self.page_load_timeout)
             return driver, profile_dir
         except WebDriverException as exc:
             msg = exc.msg or ''
-            shutil.rmtree(profile_dir, ignore_errors=True)
+            release_chrome_driver(driver, profile_dir)
             if 'ERR_CONNECTION_REFUSED' in msg or 'ERR_CONNECTION_CLOSED' in msg:
                 _LOGGER.error('Connection to Gateway refused/closed while opening login page')
                 return None, None
+            raise
+        except Exception:
+            release_chrome_driver(driver, profile_dir)
             raise
 
 
