@@ -464,9 +464,9 @@ class HardenedIbeamTests(unittest.TestCase):
             'IBEAM_OUTPUTS_DIR': str(Path(self.tmp_dir) / 'outputs'),
             'IBEAM_CHROME_DRIVER_PATH': '/usr/bin/chromedriver',
         }
-        with mock.patch.dict(os.environ, env_vars, clear=False):
-            importlib.reload(var)
-            try:
+        try:
+            with mock.patch.dict(os.environ, env_vars, clear=False):
+                importlib.reload(var)
                 for flag in ('--check', '--tickle', '--authenticate', '--kill'):
                     with (
                         mock.patch('sys.argv', ['ibeam_starter.py', flag]),
@@ -486,6 +486,7 @@ class HardenedIbeamTests(unittest.TestCase):
                         http_inst.logout.assert_not_called()
                         if flag == '--kill':
                             http_cls.assert_not_called()
+                            proc_cls.return_value.kill_gateway.assert_called_once()
                         else:
                             passed_ih = http_cls.call_args.kwargs['inputs_handler']
                             self.assertEqual(passed_ih.cacert_pem_path, daemon_ih.cacert_pem_path)
@@ -503,8 +504,8 @@ class HardenedIbeamTests(unittest.TestCase):
                         http_cls.return_value.tickle.return_value = Status(running=False)
                         strat_cls.return_value.try_authenticating.return_value = (False, False, Status())
                         self.assertEqual(ibeam_starter.main(), 1)
-            finally:
-                importlib.reload(var)
+        finally:
+            importlib.reload(var)
 
         self.assertEqual(Path(daemon_ih.cacert_pem_path).read_bytes(), orig_pem)
         self.assertEqual(Path(daemon_ih.conf_yaml_path).read_bytes(), orig_conf)
@@ -606,27 +607,36 @@ class HardenedIbeamTests(unittest.TestCase):
         inputs_mock.conf_dir = str(Path(self.tmp_dir) / 'conf')
         inputs_mock.logback_xml_path = str(Path(self.tmp_dir) / 'logback.xml')
 
+        verify_mock = mock.Mock(return_value=Status(running=False))
         proc = ProcessHandler(
             gateway_dir='/srv/clientportal.gw',
             gateway_process_match='GatewayStart',
             gateway_startup=2,
-            verify_connection=lambda: Status(running=False),
+            verify_connection=verify_mock,
             inputs_handler=inputs_mock,
         )
         fake_popen = mock.Mock()
-        fake_popen.poll.return_value = 137
         fake_popen.returncode = 137
         fake_proc_obj = mock.Mock()
         fake_proc_obj.pid = 4242
 
+        # Loop 1 premature JVM exit returns None before probing HTTPS.
+        fake_popen.poll.side_effect = [137]
         with (
-            mock.patch('ibeam.src.handlers.process_handler.subprocess.Popen', return_value=fake_popen) as popen_cls,
-            mock.patch('ibeam.src.handlers.process_handler._find_procs_by_name', side_effect=[[], [fake_proc_obj]]),
+            mock.patch('ibeam.src.handlers.process_handler.subprocess.Popen', return_value=fake_popen),
+            mock.patch('ibeam.src.handlers.process_handler._find_procs_by_name', return_value=[]),
             mock.patch('ibeam.src.handlers.process_handler.time.sleep'),
         ):
-            # In Loop 1 fake_popen.poll() is mocked to 137 (premature crash before pid lookup),
-            # so let Loop 1 succeed (poll() == None) and Loop 2 hit premature exit (137).
-            fake_popen.poll.side_effect = [None, 137]
+            self.assertIsNone(proc.start_gateway())
+        verify_mock.assert_not_called()
+
+        # Loop 2 premature JVM exit during HTTPS wait returns None cleanly.
+        fake_popen.poll.side_effect = [None, None, 137]
+        with (
+            mock.patch('ibeam.src.handlers.process_handler.subprocess.Popen', return_value=fake_popen) as popen_cls,
+            mock.patch('ibeam.src.handlers.process_handler._find_procs_by_name', side_effect=[[], [], [fake_proc_obj]]),
+            mock.patch('ibeam.src.handlers.process_handler.time.sleep'),
+        ):
             result = proc.start_gateway()
 
         self.assertIsNone(result)
